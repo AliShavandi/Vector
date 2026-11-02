@@ -58,7 +58,8 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
 ## Directory Structure (proposed — adjust as the project grows, keep this section current)
 
 ```
-/App                 — App entry point, window management, menu bar, launch screen
+/App                 — App entry point, window management, menu bar, launch screen; Document (one open file:
+                       buffer, undo, selections, parse, save state) and Workspace (a window's tabs), save/close prompts
 /Account             — Sign-up/log-in UI, Supabase client, account state (app shell, not core)
 /Core
   /Buffer            — Text buffer / rope, value-type internals
@@ -72,7 +73,7 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
 /Extensions
   /JSRuntime         — JavaScriptCore embedding, extension API surface
   /BuiltIn           — Bundled extensions: LSP configs per language, statusline, fuzzy finder, git panel, AI orchestration
-/UI                  — SwiftUI chrome: sidebars, command palette, settings, Claude chat panel
+/UI                  — SwiftUI chrome: tab bar, sidebars, command palette, settings, Claude chat panel
 /Visualization       — SceneKit-based project graph (2D/3D)
 /Tests
 ```
@@ -93,7 +94,7 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
 
 ## Roadmap Reference
 
-See the project plan doc for the full phase breakdown, including Phase 2.5 (Backend & User Accounts). Current phase: **Phase 1 — in progress** (done so far: rope buffer, AppKit viewport with open/save and undo/redo, tree-sitter highlighting, typing undo coalescing, multi-cursor editing, keymap with basic line commands) (update this line as phases complete, so a fresh Claude Code session immediately knows where the project stands).
+See the project plan doc for the full phase breakdown, including Phase 2.5 (Backend & User Accounts). Current phase: **Phase 1 complete** (rope buffer, AppKit viewport, tree-sitter highlighting, undo with typing coalescing, multi-cursor editing, keymap with basic line commands, documents and tabs, atomic saves with an in-place fallback, unsaved-changes prompts on close and quit); next is Phase 2 per the plan doc. Known follow-ups: detecting files changed on disk, autosave, disambiguating same-named tabs, an undo-history cap (update this line as phases complete, so a fresh Claude Code session immediately knows where the project stands).
 
 ## Working With Claude Code On This Project
 

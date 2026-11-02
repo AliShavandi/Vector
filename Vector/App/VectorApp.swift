@@ -10,22 +10,19 @@ import SwiftUI
 
 @main
 struct VectorApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    init() {
+        // Tabs are Vector's own; macOS window tabs would add a second, competing set of tab commands.
+        NSWindow.allowsAutomaticWindowTabbing = false
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
         }
         .commands {
-            // Sent down the responder chain, so they reach the key window's EditorViewport.
-            CommandGroup(after: .newItem) {
-                Button("Open…") { send(#selector(EditorViewport.openDocument(_:))) }
-                    .keyboardShortcut("o")
-            }
-            CommandGroup(replacing: .saveItem) {
-                Button("Save") { send(#selector(EditorViewport.saveDocument(_:))) }
-                    .keyboardShortcut("s")
-                Button("Save As…") { send(#selector(EditorViewport.saveDocumentAs(_:))) }
-                    .keyboardShortcut("s", modifiers: [.command, .shift])
-            }
+            WorkspaceCommands()
             // SwiftUI's default Edit menu has no Find items, so the text view's find bar had no way to open.
             CommandGroup(after: .pasteboard) {
                 Menu("Find") {
@@ -42,10 +39,6 @@ struct VectorApp: App {
                 }
             }
         }
-    }
-
-    private func send(_ action: Selector) {
-        NSApp.sendAction(action, to: nil, from: nil)
     }
 
     /// NSTextView reads which find action to run from the sender's tag, as it would from a menu item's.

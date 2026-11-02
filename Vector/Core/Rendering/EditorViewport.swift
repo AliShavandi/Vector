@@ -4,7 +4,7 @@
 //
 //  Created by Ali Shavandi on 2026-10-25.
 //
-//  NSTextView-based editor viewport over a TextBuffer. AppKit only — not SwiftUI.
+//  NSTextView-based editor viewport showing one Document at a time. AppKit only — not SwiftUI.
 //
 //  The text view renders from its own NSTextStorage (a UTF-16 copy); every change is mirrored into the
 //  TextBuffer, which stays the source of truth for parsing, LSP, and undo. A rope-backed NSTextStorage that
@@ -18,13 +18,9 @@
 import AppKit
 
 final class EditorViewport: NSView, NSTextViewDelegate {
-    /// Owned here rather than in an observable model, so keystrokes never invalidate SwiftUI and the rope keeps
-    /// its in-place edit path.
-    private(set) var state = EditorState()
-    private(set) var fileURL: URL?
-    /// The text as last opened or saved. Undo restores exact Rope versions, so identity tells us if we're back.
-    private var savedText = Rope()
-    /// Nil for files with no registered grammar (and untitled buffers).
+    /// The document on screen. Its `state` isn't observed, so keystrokes never invalidate SwiftUI.
+    private(set) var document = Document()
+    /// Colors from the document's parse; nil for plain text and untitled documents.
     private var highlighter: SyntaxHighlighter?
     /// The typing the last undo step is still open to, if any.
     private var typingRun: TypingRun?
@@ -48,9 +44,16 @@ final class EditorViewport: NSView, NSTextViewDelegate {
     private let scrollView = NSScrollView()
     private let textView = EditorTextView(usingTextLayoutManager: false)
 
+    // `_modify` rather than `set`, so edits mutate the document's buffer in place: a get/set round trip would copy
+    // it, and the rope would lose its in-place edit path.
+    private var state: EditorState {
+        get { document.state }
+        _modify { yield &document.state }
+    }
+
     private var buffer: TextBuffer {
         get { state.buffer }
-        set { state.buffer = newValue }
+        _modify { yield &state.buffer }
     }
 
     private let textAttributes: [NSAttributedString.Key: Any] = [
@@ -127,7 +130,6 @@ final class EditorViewport: NSView, NSTextViewDelegate {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         window?.makeFirstResponder(textView)
-        updateWindow()
     }
 
     // MARK: Mirroring edits into the buffer
@@ -178,7 +180,7 @@ final class EditorViewport: NSView, NSTextViewDelegate {
             state.selections = SelectionSet(.caret(last.newRange.upperBound))
             self.textView.secondarySelections = []
         }
-        highlighter?.bufferDidChange(bufferEdits)
+        document.syntax?.bufferDidChange(bufferEdits)
         return true
     }
 
@@ -201,8 +203,9 @@ final class EditorViewport: NSView, NSTextViewDelegate {
         textView.secondarySelections = []
     }
 
-    /// Shows `state.selections` in the text view: the primary natively, the rest drawn by the text view.
-    private func showSelections() {
+    /// Shows `state.selections` in the text view: the primary natively, the rest drawn by the text view. Scrolls the
+    /// primary's head into view unless `scroll` is false.
+    private func showSelections(scroll: Bool = true) {
         let text = buffer.text
         let primary = state.selections.primary
         let primaryRange = utf16Range(primary.range, in: text)
@@ -210,7 +213,9 @@ final class EditorViewport: NSView, NSTextViewDelegate {
         textView.secondarySelections = state.selections.items.indices
             .filter { $0 != state.selections.primaryIndex }
             .map { utf16Range(state.selections.items[$0].range, in: text) }
-        textView.scrollRangeToVisible(NSRange(location: text.utf16Offset(at: primary.head), length: 0))
+        if scroll {
+            textView.scrollRangeToVisible(NSRange(location: text.utf16Offset(at: primary.head), length: 0))
+        }
     }
 
     private func driveSelection(_ body: () -> Void) {
@@ -284,7 +289,7 @@ final class EditorViewport: NSView, NSTextViewDelegate {
     }
 
     private func toggleLineComment() {
-        guard let token = fileURL.flatMap(SyntaxLanguage.forFile)?.lineComment else {
+        guard let token = document.language?.lineComment else {
             NSSound.beep()  // plain text, or a language without line comments
             return
         }
@@ -395,7 +400,7 @@ final class EditorViewport: NSView, NSTextViewDelegate {
     private func applyEngineEdits(_ edits: [BufferEdit], from previous: Rope) {
         if !edits.isEmpty {
             driveSelection { mirrorIntoStorage(edits, from: previous) }
-            highlighter?.bufferDidChange(edits)
+            document.syntax?.bufferDidChange(edits)
             textView.didChangeText()
         }
         showSelections()
@@ -421,7 +426,7 @@ final class EditorViewport: NSView, NSTextViewDelegate {
 
     func textDidChange(_ notification: Notification) {
         assert(textView.textStorage?.length == buffer.text.utf16Count, "text storage and buffer diverged")
-        updateWindow()
+        document.updateDirty()
     }
 
     private static func byteRange(of range: NSRange, in text: Rope) -> Range<Int> {
@@ -460,104 +465,81 @@ final class EditorViewport: NSView, NSTextViewDelegate {
         storage.endEditing()
     }
 
-    // MARK: Open / Save
-    // Stopgap: file handling moves to a document/workspace layer once there are tabs.
+    // MARK: Showing a document
 
-    @objc func openDocument(_ sender: Any?) {
-        guard let window else { return }
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        Task {
-            guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return }
-            open(url)
-        }
-    }
-
-    @objc func saveDocument(_ sender: Any?) {
-        if let fileURL {
-            write(to: fileURL)
-        } else {
-            saveDocumentAs(sender)
-        }
-    }
-
-    @objc func saveDocumentAs(_ sender: Any?) {
-        guard let window else { return }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = fileURL?.lastPathComponent ?? "Untitled.txt"
-        Task {
-            guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return }
-            write(to: url)
-        }
-    }
-
-    func open(_ url: URL) {
-        do {
-            state = EditorState(buffer: try TextBuffer(contentsOf: Data(contentsOf: url)))
-        } catch TextBufferError.invalidUTF8 {
-            showAlert("“\(url.lastPathComponent)” isn’t valid UTF-8 text.")
-            return
-        } catch {
-            showAlert(error.localizedDescription)
-            return
-        }
-        fileURL = url
-        savedText = buffer.text
+    /// Shows `document`, picking up its text, selections, scroll position, and parse where they were left. Only the
+    /// shown document has text storage and layout; switching rebuilds them from its buffer.
+    func show(_ document: Document) {
+        guard document !== self.document else { return }
+        if textView.hasMarkedText() { textView.unmarkText() }
+        // Keystrokes before and after a switch never undo as one step.
+        buffer.breakUndoCoalescing()
         typingRun = nil
+        self.document.viewState = captureViewState()
+
+        self.document = document
         driveSelection {
             textView.textStorage?.setAttributedString(
                 NSAttributedString(string: buffer.text.description, attributes: textAttributes))
         }
-        showSelections()
-        highlighter = nil  // new buffer: never reuse the old parse, even for the same language
-        updateHighlighter()
-        updateWindow()
+        showSelections(scroll: false)
+        restore(document.viewState)
+        syncHighlighter()
     }
 
-    private func write(to url: URL) {
-        do {
-            // Not .atomic: the sandbox grants access to the chosen file only, not a temp file beside it.
-            try buffer.encoded().write(to: url)
-        } catch {
-            showAlert(error.localizedDescription)
-            return
+    /// The top visible line, as a text position rather than a point: layout is non-contiguous, so a point's meaning
+    /// depends on how much has been laid out.
+    private func captureViewState() -> Document.ViewState {
+        guard let layoutManager = textView.layoutManager, let container = textView.textContainer,
+              layoutManager.numberOfGlyphs > 0 else { return Document.ViewState() }
+        let visible = scrollView.contentView.bounds
+        let origin = textView.textContainerOrigin
+        let glyph = layoutManager.glyphIndex(for: NSPoint(x: 0, y: visible.minY - origin.y), in: container)
+        let lineTop = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + origin.y
+        let character = layoutManager.characterIndexForGlyph(at: glyph)
+        return Document.ViewState(topOffset: buffer.text.offset(atUTF16: character),
+                                  offsetIntoTopLine: Double(visible.minY - lineTop), scrollX: Double(visible.minX))
+    }
+
+    private func restore(_ viewState: Document.ViewState) {
+        guard let layoutManager = textView.layoutManager else { return }
+        let text = buffer.text
+        let offset = min(viewState.topOffset, text.utf8Count)
+        let line = text.lineRange(text.point(at: offset).row)
+        var y = 0.0
+        if line.lowerBound < text.utf8Count {
+            let glyphs = layoutManager.glyphRange(
+                forCharacterRange: NSRange(location: text.utf16Offset(at: line.lowerBound), length: 0),
+                actualCharacterRange: nil)
+            layoutManager.ensureLayout(forGlyphRange: glyphs)
+            y = layoutManager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil).minY
+                + textView.textContainerOrigin.y + viewState.offsetIntoTopLine
         }
-        fileURL = url
-        savedText = buffer.text
-        // Keep the saved state reachable by undo.
-        buffer.breakUndoCoalescing()
-        typingRun = nil
-        updateHighlighter()  // Save As may have changed the extension
-        updateWindow()
+        textView.scroll(NSPoint(x: viewState.scrollX, y: y))
     }
 
-    /// Starts, replaces, or stops highlighting to match the current file name's language. Keeps the running
-    /// highlighter (and its parse) when the language is unchanged.
-    private func updateHighlighter() {
-        let language = fileURL.flatMap(SyntaxLanguage.forFile)
-        guard highlighter == nil || language !== highlighter?.language else { return }
+    /// Matches the highlighter to the document's parse: a new one for a new document or language, none for plain
+    /// text. A document's parse outlives the highlighter, so showing it again recolors without reparsing.
+    private func syncHighlighter() {
+        guard highlighter?.syntax !== document.syntax else { return }
         textView.layoutManager?.removeTemporaryAttribute(
             .foregroundColor, forCharacterRange: NSRange(location: 0, length: textView.textStorage?.length ?? 0))
-        highlighter = language.map { language in
-            SyntaxHighlighter(language: language, textView: textView) { [unowned self] in (buffer.text, buffer.version) }
-        }
+        highlighter = document.syntax.map { SyntaxHighlighter(syntax: $0, textView: textView) }
     }
 
-    private func updateWindow() {
-        guard let window else { return }
-        window.title = fileURL?.lastPathComponent ?? "Untitled"
-        window.representedURL = fileURL
-        window.isDocumentEdited = !buffer.text.isIdentical(to: savedText)
+    // MARK: Save
+    // Through the responder chain, so it saves whatever the viewport is showing and resyncs its highlighter.
+
+    @objc func saveDocument(_ sender: Any?) {
+        Task { if await DocumentPrompts.save(document, in: window) { didSave() } }
     }
 
-    private func showAlert(_ message: String) {
-        let alert = NSAlert()
-        alert.messageText = message
-        if let window {
-            alert.beginSheetModal(for: window)
-        } else {
-            alert.runModal()
-        }
+    @objc func saveDocumentAs(_ sender: Any?) {
+        Task { if await DocumentPrompts.saveAs(document, in: window) { didSave() } }
+    }
+
+    private func didSave() {
+        typingRun = nil
+        syncHighlighter()  // Save As may have changed the language
     }
 }

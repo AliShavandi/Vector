@@ -4,83 +4,43 @@
 //
 //  Created by Ali Shavandi on 2026-10-29.
 //
-//  Keeps a SyntaxParser fed with buffer edits and colors the visible text from the latest tree. Colors are
-//  TextKit 1 temporary attributes: they only invalidate drawing, never layout, and never touch the text storage.
+//  Colors the visible text from a document's latest tree (DocumentSyntax does the parsing). Colors are TextKit 1
+//  temporary attributes: they only invalidate drawing, never layout, and never touch the text storage.
 //
 
 import AppKit
 
 final class SyntaxHighlighter {
-    let language: SyntaxLanguage
-    private let parser: SyntaxParser
+    let syntax: DocumentSyntax
     private let query: HighlightQuery?
     /// Color per capture index, resolved once from the theme.
     private let captureColors: [NSColor?]
     private weak var textView: NSTextView?
-    /// The buffer's current text and version.
-    private let currentText: () -> (text: Rope, version: UInt64)
-
-    /// The newest tree that matches the buffer, and the buffer version it was parsed from.
-    private var tree: SyntaxTree?
-    private var treeVersion: UInt64?
-    /// Edits made since the snapshot of the parse in flight (or the last parse).
-    private var pendingEdits: [BufferEdit] = []
-    private var isParsing = false
-    /// UTF-16 ranges already colored from `tree`.
+    /// UTF-16 ranges already colored from the syntax's current tree.
     private var colored = IndexSet()
 
     /// Lines colored beyond each edge of the viewport, so small scrolls don't need a query.
     private static let marginLines = 30
 
-    init(language: SyntaxLanguage, textView: NSTextView, currentText: @escaping () -> (text: Rope, version: UInt64)) {
-        self.language = language
-        parser = SyntaxParser(language: language)
-        query = language.highlightQuery
+    /// Takes over `syntax.onNewTree`; only one highlighter shows a document at a time.
+    init(syntax: DocumentSyntax, textView: NSTextView) {
+        self.syntax = syntax
+        query = syntax.language.highlightQuery
         captureColors = query?.captureNames.map(SyntaxTheme.color(forCapture:)) ?? []
         self.textView = textView
-        self.currentText = currentText
-        parseIfIdle()
+        syntax.onNewTree = { [weak self] in self?.treeDidChange() }
+        highlightVisibleText()  // a document shown again already has a tree
     }
 
-    /// Call with the edits from every buffer change (typing, undo, redo), in order.
-    func bufferDidChange(_ edits: [BufferEdit]) {
-        pendingEdits += edits
-        parseIfIdle()
-    }
-
-    /// One parse at a time: edits that arrive meanwhile queue up and go into the next parse together, which keeps
-    /// them ordered and coalesces fast typing.
-    private func parseIfIdle() {
-        guard !isParsing else { return }
-        let (text, version) = currentText()
-        let edits = pendingEdits
-        pendingEdits = []
-        isParsing = true
-        Task { [weak self, parser] in
-            let tree = await parser.parse(text, edits: edits)
-            self?.didParse(tree, version: version)
-        }
-    }
-
-    private func didParse(_ tree: SyntaxTree, version: UInt64) {
-        isParsing = false
-        guard pendingEdits.isEmpty else {
-            parseIfIdle()  // already stale
-            return
-        }
-        guard version == currentText().version else { return }
-        self.tree = tree
-        treeVersion = version
+    private func treeDidChange() {
         colored = IndexSet()
         highlightVisibleText()
     }
 
     /// Colors whatever is on screen that hasn't been colored from the current tree. Call on scroll and resize too.
     func highlightVisibleText() {
-        guard let tree, let query, let textView, let layoutManager = textView.layoutManager,
-              let container = textView.textContainer else { return }
-        let (text, version) = currentText()
-        guard version == treeVersion else { return }  // a newer parse is on its way
+        guard let tree = syntax.tree, syntax.isCurrent, let (text, _) = syntax.currentText(), let query, let textView,
+              let layoutManager = textView.layoutManager, let container = textView.textContainer else { return }
 
         let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: textView.visibleRect, in: container)
         let visible = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
