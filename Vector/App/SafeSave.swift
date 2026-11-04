@@ -5,9 +5,9 @@
 //  Created by Ali Shavandi on 2026-11-02.
 //
 //  Writing a file so a crash or full disk mid-save can't leave it truncated: write a complete copy to a temporary
-//  folder on the same volume, then swap it into place. This is how NSDocument safe-saves. The swap needs the
-//  sandbox to let us replace the file, which isn't guaranteed for a file the user picked on its own; if it fails,
-//  we write in place as before and log it.
+//  folder on the same volume, then swap it into place. This is how NSDocument safe-saves. The swap can fail where
+//  the file is writable but its folder isn't (a read-only folder) or on filesystems that don't support replacing a
+//  file this way; then we write in place instead and log it.
 //
 
 import Foundation
@@ -17,7 +17,7 @@ enum SafeSave {
     enum Method: Equatable {
         /// Swapped in whole: the file was always either the old or the new contents.
         case atomic
-        /// Overwritten in place, because the swap wasn't allowed (or the file didn't exist yet).
+        /// Overwritten in place, because the swap failed (or the file didn't exist yet).
         case inPlace
     }
 

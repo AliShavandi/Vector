@@ -31,6 +31,10 @@ This file gives Claude Code persistent context for the **Vector** project. Read 
 | **Backend / Accounts** | **Supabase (Postgres + Auth)** | Managed account system — real sign-up/log-in and a dashboard showing signup counts, with no server to host or maintain yourself. Not used for sync or collaboration (out of scope for now). |
 | 3D/graph visualization | SceneKit (2D force-directed graph as the practical daily-use mode; 3D as an explore/showcase toggle) | Built from tree-sitter hierarchy + LSP call graph + embedding-based semantic clustering |
 
+## Distribution
+
+Vector is **not sandboxed**: the App Sandbox is disabled. It ships as a direct download, signed with Hardened Runtime and notarized — not through the Mac App Store — because the terminal, LSP servers, git, the Claude CLI, and the debugger must launch subprocesses and read arbitrary files. Don't add sandbox-only workarounds (security-scoped bookmarks, powerbox-only file access); do keep Hardened Runtime enabled and add only the specific runtime exceptions a feature actually needs.
+
 ## Architecture: Core vs. Extension
 
 This is the most important architectural rule in the project — violating it is the most likely way to wreck performance.
@@ -41,6 +45,9 @@ This is the most important architectural rule in the project — violating it is
 - Tree-sitter incremental parsing
 - LSP transport (JSON-RPC framing, async I/O, request/response correlation, cancellation)
 - The local MCP server
+- Anchors: buffer positions that follow edits (for diagnostics, marks, multibuffer excerpts, and anything else that must stay attached to text)
+- The Vim modal layer (Phase 4) — modes and motions run on every keystroke
+- Font rendering, including ligature fonts
 
 **Belongs in extensions (JavaScriptCore, hot-reloadable):**
 - Per-language LSP server configuration (which command to launch, which file types map to it — NOT the transport itself)
@@ -52,6 +59,8 @@ This is the most important architectural rule in the project — violating it is
 - Sign-up/log-in screen, account state, Supabase client calls
 - Launch screen, onboarding flow, settings screen
 - This work has no interaction with the buffer/rendering hot path and can be built in parallel with core editor phases, not strictly gated behind them
+
+**Documents vs. views:** a `Document` owns the text — buffer, undo history, file, dirty state, parse. Anything per-view — cursor, selections, scroll position — lives on a view object, not on `Document`, so multiple panes can show one document with independent cursors and scroll. (Phase 1 currently keeps selections and scroll on `Document`; move them to a view object when panes land.)
 
 When in doubt: if it runs on every keystroke or every frame, it's core. If it's configuration or occasional-use orchestration, it's an extension. If it's account/onboarding/chrome, it's app shell.
 
@@ -75,6 +84,8 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
   /BuiltIn           — Bundled extensions: LSP configs per language, statusline, fuzzy finder, git panel, AI orchestration
 /UI                  — SwiftUI chrome: tab bar, sidebars, command palette, settings, Claude chat panel
 /Visualization       — SceneKit-based project graph (2D/3D)
+/Terminal            — Built-in terminal: PTY subprocess + terminal emulator view (Phase 3)
+/Git                 — Git integration (shells out to `git`) and the model behind the generic diff viewer (Phase 2)
 /Tests
 ```
 
@@ -94,7 +105,13 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
 
 ## Roadmap Reference
 
-See the project plan doc for the full phase breakdown, including Phase 2.5 (Backend & User Accounts). Current phase: **Phase 1 complete** (rope buffer, AppKit viewport, tree-sitter highlighting, undo with typing coalescing, multi-cursor editing, keymap with basic line commands, documents and tabs, atomic saves with an in-place fallback, unsaved-changes prompts on close and quit); next is Phase 2 per the plan doc. Known follow-ups: detecting files changed on disk, autosave, disambiguating same-named tabs, an undo-history cap (update this line as phases complete, so a fresh Claude Code session immediately knows where the project stands).
+See the project plan doc for the full phase breakdown, including Phase 2.5 (Backend & User Accounts). Current phase: **Phase 1 complete** (rope buffer, AppKit viewport, tree-sitter highlighting, undo with typing coalescing, multi-cursor editing, keymap with basic line commands, documents and tabs, atomic saves, falling back to in-place writes for read-only folders and unusual filesystems, unsaved-changes prompts on close and quit); next is Phase 2 per the plan doc. Known follow-ups: detecting files changed on disk, autosave, disambiguating same-named tabs, an undo-history cap (update this line as phases complete, so a fresh Claude Code session immediately knows where the project stands).
+
+Planned features by phase (alongside the plan doc):
+- **Phase 2:** git integration and a generic diff viewer; multiple panes with the per-view state refactor (cursor, selection, scroll moved off `Document` onto a view object), then anchors, then ligature fonts with font settings
+- **Phase 3:** built-in terminal; debugger UI on top of DAP
+- **Phase 4:** Vim modal layer in core
+- **Phase 7:** multibuffer editing (excerpts from many files in one editable view, built on anchors)
 
 ## Working With Claude Code On This Project
 
