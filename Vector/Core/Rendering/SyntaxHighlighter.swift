@@ -22,13 +22,13 @@ final class SyntaxHighlighter {
     /// Lines colored beyond each edge of the viewport, so small scrolls don't need a query.
     private static let marginLines = 30
 
-    /// Takes over `syntax.onNewTree`; only one highlighter shows a document at a time.
+    /// One per view: several views of a document each color their own visible text from the shared tree.
     init(syntax: DocumentSyntax, textView: NSTextView) {
         self.syntax = syntax
         query = syntax.language.highlightQuery
         captureColors = query?.captureNames.map(SyntaxTheme.color(forCapture:)) ?? []
         self.textView = textView
-        syntax.onNewTree = { [weak self] in self?.treeDidChange() }
+        syntax.observeTrees(by: self) { [weak self] in self?.treeDidChange() }
         highlightVisibleText()  // a document shown again already has a tree
     }
 

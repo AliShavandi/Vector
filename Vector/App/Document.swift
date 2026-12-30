@@ -4,8 +4,8 @@
 //
 //  Created by Ali Shavandi on 2026-11-01.
 //
-//  One open file (or untitled buffer): its text, undo history and selections, where it's saved, and its parse.
-//  The editor viewport shows one document at a time; everything that should survive switching away lives here.
+//  One open file (or untitled buffer): its text, undo history, where it's saved, and its parse. What belongs to one
+//  view of it (cursors, scroll position) is on EditorTab, so several tabs can show the same document.
 //
 
 import Foundation
@@ -14,9 +14,11 @@ import Observation
 @Observable
 final class Document: Identifiable {
     let id = UUID()
-    /// Buffer, undo history, and selections. Not observed: it changes on every keystroke, and SwiftUI only needs
-    /// `isDirty` and `title`.
-    @ObservationIgnored var state: EditorState
+    /// Text and undo history. Not observed: it changes on every keystroke, and SwiftUI only needs `isDirty` and
+    /// `title`. Empty while a tab has it lent out for an operation (see `EditorTab.state`).
+    @ObservationIgnored var buffer: TextBuffer
+    /// True while a tab has `buffer` lent out.
+    @ObservationIgnored var isBufferLent = false
     private(set) var fileURL: URL?
     /// Whether the text differs from what was last opened or saved. Updated by `updateDirty()`.
     private(set) var isDirty = false
@@ -26,26 +28,19 @@ final class Document: Identifiable {
     @ObservationIgnored private(set) var syntax: DocumentSyntax?
     /// Shown when there's no file name yet.
     let untitledName: String
-    /// Where the view was scrolled, kept while another document is showing.
-    @ObservationIgnored var viewState = ViewState()
-
-    struct ViewState {
-        /// Byte offset of the first character on the top visible line, and how far past that line's top the view was.
-        var topOffset = 0
-        var offsetIntoTopLine = 0.0
-        var scrollX = 0.0
-    }
+    /// Every tab showing this document. Weak: a tab registers itself and is dropped when it goes away.
+    @ObservationIgnored private let tabs = NSHashTable<EditorTab>.weakObjects()
 
     init(untitledName: String = "Untitled") {
-        state = EditorState()
-        savedText = state.buffer.text
+        buffer = TextBuffer()
+        savedText = buffer.text
         self.untitledName = untitledName
     }
 
     /// Reads the file. Throws `TextBufferError.invalidUTF8` for files that aren't UTF-8 text.
     init(contentsOf url: URL) throws {
-        state = EditorState(buffer: try TextBuffer(contentsOf: Data(contentsOf: url)))
-        savedText = state.buffer.text
+        buffer = try TextBuffer(contentsOf: Data(contentsOf: url))
+        savedText = buffer.text
         fileURL = url
         untitledName = "Untitled"
         updateSyntax()
@@ -56,21 +51,41 @@ final class Document: Identifiable {
 
     /// Call after edits, undo, and redo. Only writes `isDirty` when it changes, so typing doesn't redraw SwiftUI.
     func updateDirty() {
-        let dirty = !state.buffer.text.isIdentical(to: savedText)
+        assert(!isBufferLent, "updateDirty while the buffer is lent out")
+        let dirty = !buffer.text.isIdentical(to: savedText)
         if dirty != isDirty { isDirty = dirty }
+    }
+
+    /// Called by `EditorTab.init`.
+    func register(_ tab: EditorTab) {
+        tabs.add(tab)
+    }
+
+    /// Call after every change to the buffer (typing, engine edits, undo, redo) with its edits, in application order,
+    /// and the text from before them. Updates the parse once, and moves every other tab's cursors and scroll position
+    /// with the text and brings any view showing them up to date. `tab` is the one the change was made through, which
+    /// has already updated itself.
+    func didEdit(_ edits: [BufferEdit], from previous: Rope, by tab: EditorTab?) {
+        assert(!isBufferLent, "didEdit while the buffer is lent out")
+        guard !edits.isEmpty else { return }
+        syntax?.bufferDidChange(edits)
+        for other in tabs.allObjects where other !== tab {
+            other.documentDidChange(edits, from: previous)
+        }
     }
 
     /// Saves to `url`, which becomes the document's file. A new extension can change the language. Returns whether
     /// the save was atomic (see `SafeSave`).
     @discardableResult
     func write(to url: URL) throws -> SafeSave.Method {
-        let method = try SafeSave.write(state.buffer.encoded(), to: url)
+        let method = try SafeSave.write(buffer.encoded(), to: url)
         fileURL = url
-        savedText = state.buffer.text
+        savedText = buffer.text
         // Keep the saved state reachable by undo.
-        state.buffer.breakUndoCoalescing()
+        buffer.breakUndoCoalescing()
         updateSyntax()
         updateDirty()
+        for tab in tabs.allObjects { tab.view?.documentFileDidChange() }
         return method
     }
 
@@ -81,7 +96,10 @@ final class Document: Identifiable {
         guard language !== syntax?.language else { return }
         syntax = language.map { language in
             DocumentSyntax(language: language) { [weak self] in
-                self.map { ($0.state.buffer.text, $0.state.buffer.version) }
+                self.map { document in
+                    assert(!document.isBufferLent, "the parse read the buffer while it was lent out")
+                    return (document.buffer.text, document.buffer.version)
+                }
             }
         }
     }

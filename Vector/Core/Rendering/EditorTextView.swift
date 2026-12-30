@@ -36,6 +36,8 @@ final class EditorTextView: NSTextView {
     }
     /// One system caret per empty secondary selection; they blink on their own.
     private var secondaryCarets: [NSTextInsertionIndicator] = []
+    /// Where the secondary carets are drawn, in view coordinates.
+    var secondaryCaretFrames: [NSRect] { secondaryCarets.map(\.frame) }
 
     private var hasMultipleSelections: Bool { viewport?.hasMultipleSelections ?? false }
 
@@ -207,10 +209,23 @@ final class EditorTextView: NSTextView {
         while secondaryCarets.count > carets.count {
             secondaryCarets.removeLast().removeFromSuperview()
         }
+        positionSecondaryCarets()
+        updateCaretVisibility()
+    }
+
+    private func positionSecondaryCarets() {
+        let carets = secondarySelections.filter { $0.length == 0 }
         for (indicator, caret) in zip(secondaryCarets, carets) {
             indicator.frame = caretRect(at: caret.location)
         }
-        updateCaretVisibility()
+    }
+
+    /// With non-contiguous layout, text that hasn't been laid out yet only has an estimated position, which moves once
+    /// it is laid out, e.g. after switching tabs replaces the text. The carets are subviews, so they don't follow on
+    /// their own; the resize that layout causes brings a layout pass, which repositions them.
+    override func layout() {
+        super.layout()
+        if !secondaryCarets.isEmpty { positionSecondaryCarets() }
     }
 
     /// Where an insertion point at UTF-16 offset `index` is drawn, in view coordinates.
@@ -244,7 +259,9 @@ final class EditorTextView: NSTextView {
 
     override func becomeFirstResponder() -> Bool {
         defer { updateCaretVisibility(); setNeedsDisplay(visibleRect) }
-        return super.becomeFirstResponder()
+        guard super.becomeFirstResponder() else { return false }
+        viewport?.textViewDidBecomeFirstResponder()
+        return true
     }
 
     override func resignFirstResponder() -> Bool {

@@ -51,7 +51,9 @@ This is the most important architectural rule in the project — violating it is
 
 **Belongs in extensions (JavaScriptCore, hot-reloadable):**
 - Per-language LSP server configuration (which command to launch, which file types map to it — NOT the transport itself)
-- Statusline, fuzzy finder UI logic, file tree, git gutter
+- Statusline, fuzzy finder UI logic, file tree, git gutter. (The file tree is native for now — `App/FileTree.swift`
+  and `UI/FileTreeSidebar.swift` — because there is no JS runtime yet; its listing rules are already separated out
+  in `FileTreePolicy` so they can move into an extension when one exists.)
 - Keymaps, autocmds, user config
 - AI feature orchestration (prompt templates, when to trigger completion, RAG formatting) — calling into native "AI services" APIs, not reimplementing inference in script
 
@@ -60,7 +62,7 @@ This is the most important architectural rule in the project — violating it is
 - Launch screen, onboarding flow, settings screen
 - This work has no interaction with the buffer/rendering hot path and can be built in parallel with core editor phases, not strictly gated behind them
 
-**Documents vs. views:** a `Document` owns the text — buffer, undo history, file, dirty state, parse. Anything per-view — cursor, selections, scroll position — lives on a view object, not on `Document`, so multiple panes can show one document with independent cursors and scroll. (Phase 1 currently keeps selections and scroll on `Document`; move them to a view object when panes land.)
+**Documents vs. views:** a `Document` owns the text — buffer, undo history, file, dirty state, parse. Anything per-view — cursor, selections, scroll position — lives on a view object, not on `Document`, so multiple panes can show one document with independent cursors and scroll. That view object is `EditorTab` (`App/EditorTab.swift`); an editing-engine operation borrows the document's buffer through `EditorTab.state`.
 
 When in doubt: if it runs on every keystroke or every frame, it's core. If it's configuration or occasional-use orchestration, it's an extension. If it's account/onboarding/chrome, it's app shell.
 
@@ -68,7 +70,9 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
 
 ```
 /App                 — App entry point, window management, menu bar, launch screen; Document (one open file:
-                       buffer, undo, selections, parse, save state) and Workspace (a window's tabs), save/close prompts
+                       buffer, undo, parse, save state), EditorTab (one view of a document: cursors, scroll), Pane
+                       (a row of tabs), Workspace (a window's folder, documents and panes), FileTree (the folder's
+                       nodes, kept current by FSEvents), save/close prompts
 /Account             — Sign-up/log-in UI, Supabase client, account state (app shell, not core)
 /Core
   /Buffer            — Text buffer / rope, value-type internals
@@ -82,7 +86,7 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
 /Extensions
   /JSRuntime         — JavaScriptCore embedding, extension API surface
   /BuiltIn           — Bundled extensions: LSP configs per language, statusline, fuzzy finder, git panel, AI orchestration
-/UI                  — SwiftUI chrome: tab bar, sidebars, command palette, settings, Claude chat panel
+/UI                  — SwiftUI chrome: tab bar, file tree sidebar, command palette, settings, Claude chat panel
 /Visualization       — SceneKit-based project graph (2D/3D)
 /Terminal            — Built-in terminal: PTY subprocess + terminal emulator view (Phase 3)
 /Git                 — Git integration (shells out to `git`) and the model behind the generic diff viewer (Phase 2)
@@ -105,10 +109,10 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
 
 ## Roadmap Reference
 
-See the project plan doc for the full phase breakdown, including Phase 2.5 (Backend & User Accounts). Current phase: **Phase 1 complete** (rope buffer, AppKit viewport, tree-sitter highlighting, undo with typing coalescing, multi-cursor editing, keymap with basic line commands, documents and tabs, atomic saves, falling back to in-place writes for read-only folders and unusual filesystems, unsaved-changes prompts on close and quit); next is Phase 2 per the plan doc. Known follow-ups: detecting files changed on disk, autosave, disambiguating same-named tabs, an undo-history cap (update this line as phases complete, so a fresh Claude Code session immediately knows where the project stands).
+See the project plan doc for the full phase breakdown, including Phase 2.5 (Backend & User Accounts). Current phase: **Phase 2, slice 1 complete** (on top of Phase 1's rope buffer, AppKit viewport, tree-sitter highlighting, undo with typing coalescing, multi-cursor editing, keymap, atomic saves and unsaved-changes prompts): per-view state on `EditorTab` with every view of a document kept in sync, panes with per-pane tabs and Split Right (⌘\), Open Folder (⇧⌘O; a second folder opens a new window) with a native file tree sidebar watched through FSEvents. Next in Phase 2: git integration and the diff viewer, then anchors, then ligature fonts. Known follow-ups: detecting open files changed on disk, autosave, disambiguating same-named tabs, an undo-history cap, Open Recent, restoring windows and folders on relaunch, keyboard navigation in the file tree (update this line as phases complete, so a fresh Claude Code session immediately knows where the project stands).
 
 Planned features by phase (alongside the plan doc):
-- **Phase 2:** git integration and a generic diff viewer; multiple panes with the per-view state refactor (cursor, selection, scroll moved off `Document` onto a view object), then anchors, then ligature fonts with font settings
+- **Phase 2:** multiple panes with the per-view state refactor (done), Open Folder and the file tree (done); git integration and a generic diff viewer; then anchors, then ligature fonts with font settings
 - **Phase 3:** built-in terminal; debugger UI on top of DAP
 - **Phase 4:** Vim modal layer in core
 - **Phase 7:** multibuffer editing (excerpts from many files in one editable view, built on anchors)

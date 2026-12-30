@@ -43,6 +43,21 @@ nonisolated struct BufferEdit: Hashable, Sendable {
         )
     }
 
+    /// Where `offset` ends up after `edits` (in application order). Offsets before an edit, or at its start, stay put
+    /// (so text inserted at a caret goes after it); offsets after it move with the text; offsets inside the replaced
+    /// range go to the end of the new text.
+    static func map(_ offset: Int, through edits: [BufferEdit]) -> Int {
+        edits.reduce(offset) { offset, edit in
+            if offset <= edit.oldRange.lowerBound {
+                offset
+            } else if offset >= edit.oldRange.upperBound {
+                offset + edit.newRange.count - edit.oldRange.count
+            } else {
+                edit.newRange.upperBound
+            }
+        }
+    }
+
     /// The net change made by `edits` (in application order) as disjoint replacements, ascending: byte ranges in the
     /// text before the first edit, each paired with the range holding its new text after the last edit.
     /// `resultLength` is the byte length after the last edit.

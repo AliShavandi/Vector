@@ -14,15 +14,15 @@ enum DocumentPrompts {
     /// Workspaces with a close in progress, so a second ⌘W doesn't stack another sheet on the first.
     private static var closing: Set<ObjectIdentifier> = []
 
-    /// ⌘W and a tab's ×.
-    static func closeTab(_ document: Document, in workspace: Workspace, window: NSWindow? = NSApp.keyWindow) {
+    /// ⌘W and a tab's ×. Asks about unsaved changes only if it's the document's last tab.
+    static func closeTab(_ tab: EditorTab, in workspace: Workspace, window: NSWindow? = NSApp.keyWindow) {
         whileClosing(workspace) {
-            _ = await workspace.close(document, decide: { await decide($0, in: window) },
+            _ = await workspace.close(tab, decide: { await decide($0, in: window) },
                                       save: { await save($0, in: window) })
         }
     }
 
-    /// ⇧⌘W and the window's close button: asks about each tab with unsaved changes, then closes the window.
+    /// ⇧⌘W and the window's close button: asks about each document with unsaved changes, then closes the window.
     /// Cancelling any prompt keeps the window and all its tabs.
     static func closeWindow(_ window: NSWindow, workspace: Workspace) {
         whileClosing(workspace) {
@@ -30,7 +30,7 @@ enum DocumentPrompts {
         }
     }
 
-    /// Asks about each of the workspace's unsaved tabs in turn. Returns false if one was cancelled.
+    /// Asks about each of the workspace's unsaved documents in turn. Returns false if one was cancelled.
     static func confirmClosingAll(_ workspace: Workspace, in window: NSWindow?) async -> Bool {
         await workspace.confirmClosingAll(decide: { await decide($0, in: window) }, save: { await save($0, in: window) })
     }

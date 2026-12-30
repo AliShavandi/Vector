@@ -7,18 +7,40 @@
 //  The buffer plus its selections, and the edits and movements that act on every selection at once. Pure Swift,
 //  no AppKit: the viewport feeds it input and mirrors the returned edits into its text storage.
 //
+//  The buffer belongs to the document and the cursors to one view of it, so an EditorState is put together for each
+//  operation (see `EditorTab.state`) rather than stored.
+//
 
 import Foundation
 
 nonisolated struct EditorState: Sendable {
     var buffer: TextBuffer
-    var selections: SelectionSet
-    /// The word "select next occurrence" started from a caret with, which it matches only as a whole word.
-    private var wholeWordSearch: String?
+    var cursors: Cursors
+
+    /// The per-view part: what a view keeps between operations.
+    struct Cursors: Sendable {
+        var selections = SelectionSet()
+        /// The word "select next occurrence" started from a caret with, which it matches only as a whole word.
+        fileprivate var wholeWordSearch: String?
+    }
 
     init(buffer: TextBuffer = TextBuffer(), selections: SelectionSet = SelectionSet()) {
+        self.init(buffer: buffer, cursors: Cursors(selections: selections))
+    }
+
+    init(buffer: TextBuffer, cursors: Cursors) {
         self.buffer = buffer
-        self.selections = selections
+        self.cursors = cursors
+    }
+
+    var selections: SelectionSet {
+        get { cursors.selections }
+        _modify { yield &cursors.selections }
+    }
+
+    private var wholeWordSearch: String? {
+        get { cursors.wholeWordSearch }
+        _modify { yield &cursors.wholeWordSearch }
     }
 
     enum Deletion: Sendable {

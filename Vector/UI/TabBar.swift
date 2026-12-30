@@ -4,29 +4,31 @@
 //
 //  Created by Ali Shavandi on 2026-11-02.
 //
-//  The row of open documents above the editor. SwiftUI chrome: it observes only each document's title and dirty
-//  flag, never its text, so typing doesn't redraw it.
+//  A pane's row of tabs, above its editor. SwiftUI chrome: it observes only each document's title and dirty flag,
+//  never its text, so typing doesn't redraw it.
 //
 
 import SwiftUI
 
 struct TabBar: View {
-    let workspace: Workspace
+    let pane: Pane
+    /// Shows a tab; also makes the pane active.
+    let activate: (EditorTab) -> Void
     /// Closes a tab, asking about unsaved changes first.
-    let close: (Document) -> Void
+    let close: (EditorTab) -> Void
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 0) {
-                    ForEach(workspace.documents) { document in
-                        Tab(document: document, isActive: document.id == workspace.activeID,
-                            activate: { workspace.activate(document.id) }, close: { close(document) })
-                            .id(document.id)
+                    ForEach(pane.tabs) { tab in
+                        Tab(document: tab.document, isActive: tab.id == pane.activeTabID,
+                            activate: { activate(tab) }, close: { close(tab) })
+                            .id(tab.id)
                     }
                 }
             }
-            .onChange(of: workspace.activeID) { _, id in
+            .onChange(of: pane.activeTabID) { _, id in
                 guard let id else { return }
                 withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id) }
             }

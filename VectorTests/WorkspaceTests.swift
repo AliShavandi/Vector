@@ -22,6 +22,36 @@ private func file(_ name: String, in folder: URL, contents: String) throws -> UR
     return url
 }
 
+private extension Document {
+    /// Runs an editing-engine operation through a throwaway tab, for tests that don't need a view's cursors to last.
+    @discardableResult
+    func edit<Result>(_ operation: (inout EditorState) -> Result) -> Result {
+        let tab = EditorTab(document: self)
+        return operation(&tab.state)
+    }
+}
+
+private extension Workspace {
+    /// The tests below were written for one pane, where each document has exactly one tab: these speak of tabs by
+    /// their document.
+    var activeID: Document.ID? { activeDocument?.id }
+
+    func activate(_ id: Document.ID) {
+        if let document = documents.first(where: { $0.id == id }) { reveal(document) }
+    }
+
+    func close(_ id: Document.ID) {
+        for document in documents where document.id == id {
+            for tab in tabs(of: document) { close(tab) }
+        }
+    }
+
+    func close(_ document: Document, decide: (Document) async -> CloseDecision,
+               save: (Document) async -> Bool) async -> Bool {
+        await close(tabs(of: document)[0], decide: decide, save: save)
+    }
+}
+
 /// Waits until `syntax` has parsed the buffer as it is now.
 @MainActor
 private func waitForTree(_ syntax: DocumentSyntax) async throws {
@@ -39,19 +69,19 @@ struct DocumentTests {
         let document = try Document(contentsOf: url)
         #expect(!document.isDirty)
 
-        document.state.insert("x")
+        document.edit { $0.insert("x") }
         document.updateDirty()
         #expect(document.isDirty)
-        document.state.undo()
+        document.edit { $0.undo() }
         document.updateDirty()
         #expect(!document.isDirty)  // back to the saved text
 
-        document.state.insert("// ")
+        document.edit { $0.insert("// ") }
         document.updateDirty()
         try document.write(to: url)
         #expect(!document.isDirty)
         #expect(try String(contentsOf: url, encoding: .utf8) == "// let a = 1\n")
-        document.state.undo()
+        document.edit { $0.undo() }
         document.updateDirty()
         #expect(document.isDirty)  // undoing past a save is a change again
     }
@@ -79,9 +109,11 @@ struct DocumentTests {
     @Test func crlfFilesSaveWithCRLF() throws {
         let url = try file("w.txt", in: temporaryFolder(), contents: "one\r\ntwo\r\n")
         let document = try Document(contentsOf: url)
-        #expect(document.state.buffer.text.description == "one\ntwo\n")
-        document.state.selections = SelectionSet(.caret(document.state.buffer.text.utf8Count))
-        document.state.insert("three\n")
+        #expect(document.buffer.text.description == "one\ntwo\n")
+        document.edit { state in
+            state.selections = SelectionSet(.caret(state.buffer.text.utf8Count))
+            return state.insert("three\n")
+        }
         try document.write(to: url)
         #expect(try Data(contentsOf: url) == Data("one\r\ntwo\r\nthree\r\n".utf8))
     }
@@ -103,16 +135,19 @@ struct DocumentTests {
 
         for step in 0..<40 {
             let document = step.isMultiple(of: 2) ? first : second
-            let text = document.state.buffer.text
+            let text = document.buffer.text
             let offset = text.clipOffset(Int.random(in: 0...text.utf8Count, using: &rng), bias: .backward)
-            document.state.selections = SelectionSet(.caret(offset))
-            let edits = document.state.insert(snippets.randomElement(using: &rng)!)
+            let snippet = snippets.randomElement(using: &rng)!
+            let edits = document.edit { state in
+                state.selections = SelectionSet(.caret(offset))
+                return state.insert(snippet)
+            }
             document.syntax?.bufferDidChange(edits)
         }
         for document in [first, second] {
             let syntax = try #require(document.syntax)
             try await waitForTree(syntax)
-            let fresh = await SyntaxParser(language: .swift).parse(document.state.buffer.text, edits: [])
+            let fresh = await SyntaxParser(language: .swift).parse(document.buffer.text, edits: [])
             #expect(syntax.tree?.sExpression == fresh.sExpression)
         }
     }
@@ -123,7 +158,7 @@ struct DocumentTests {
         weak var syntax: DocumentSyntax?
         do {
             let opened = try Document(contentsOf: file("C.swift", in: temporaryFolder(), contents: "let c = 3\n"))
-            opened.syntax?.bufferDidChange(opened.state.insert("let d = 4\n"))  // a parse is now in flight
+            opened.syntax?.bufferDidChange(opened.edit { $0.insert("let d = 4\n") })  // a parse is now in flight
             document = opened
             syntax = opened.syntax
         }
@@ -132,6 +167,60 @@ struct DocumentTests {
             try #require(ContinuousClock.now < deadline, "document or syntax still alive")
             try await Task.sleep(for: .milliseconds(5))
         }
+    }
+}
+
+@MainActor
+struct EditorTabTests {
+    @Test func tabsOnOneDocumentShareTheTextButNotTheCursors() {
+        let document = Document()
+        let first = EditorTab(document: document)
+        let second = EditorTab(document: document)
+        first.state.insert("hello")
+        second.state.selections = SelectionSet(.caret(0))
+        second.state.insert("> ")
+        #expect(document.buffer.text.description == "> hello")
+        #expect(first.cursors.selections.primary == .caret(5))
+        #expect(second.cursors.selections.primary == .caret(2))
+
+        // "Select next occurrence" remembers its word per tab.
+        first.state.selections = SelectionSet(.caret(3))
+        let selected = first.state.selectNextOccurrence()
+        #expect(selected)
+        #expect(first.cursors.selections.primary == Selection(anchor: 2, head: 7))
+        #expect(second.cursors.selections.primary == .caret(2))
+    }
+
+    @Test func operationsBorrowTheBufferAndGiveItBack() {
+        let document = Document()
+        let tab = EditorTab(document: document)
+        tab.state.insert("abc")
+        let version = document.buffer.version
+        tab.state.buffer.transact { buffer in
+            // Lent, not copied: the document holds nothing while the operation runs.
+            #expect(document.isBufferLent)
+            #expect(document.buffer.text.utf8Count == 0)
+            buffer.edit(3..<3, with: "d")
+        }
+        #expect(!document.isBufferLent)
+        #expect(document.buffer.text.description == "abcd")
+        #expect(document.buffer.version == version + 1)
+        #expect(document.buffer.canUndo)
+    }
+
+    @Test func workspaceGivesEachDocumentATab() throws {
+        let workspace = Workspace(startingUntitled: false)
+        #expect(workspace.activeTab == nil)
+        let first = workspace.newUntitled()
+        let second = workspace.newUntitled()
+        let secondTab = try #require(workspace.activeTab)
+        #expect(secondTab.document === second)
+        workspace.activate(first.id)
+        #expect(workspace.activeTab?.document === first)
+        workspace.activate(second.id)
+        #expect(workspace.activeTab === secondTab)  // the same tab, so its cursors and scroll survive switching
+        workspace.close(second.id)
+        #expect(workspace.activeTab?.document === first)
     }
 }
 
@@ -280,15 +369,17 @@ struct WorkspaceRandomizedTests {
                 let cuts = [0] + bytes.indices.filter { !bytes[$0].isUTF8Continuation }.dropFirst().map { $0 } + [bytes.count]
                 let offset = cuts.randomElement(using: &rng)!
                 let inserted = ["x", "é", "😀", "\n", "let a = 1"].randomElement(using: &rng)!
-                document.state.selections = SelectionSet(.caret(offset))
-                document.state.insert(inserted)
+                document.edit { state in
+                    state.selections = SelectionSet(.caret(offset))
+                    return state.insert(inserted)
+                }
                 document.updateDirty()
                 var text = bytes
                 text.insert(contentsOf: Array(inserted.utf8), at: offset)
                 tabs[active!].history.append((newState(), text))
             case 65..<75 where active != nil:
                 let document = workspace.activeDocument!
-                document.state.undo()
+                document.edit { $0.undo() }
                 document.updateDirty()
                 if tabs[active!].history.count > 1 { tabs[active!].history.removeLast() }
             case 75..<85 where active != nil && tabs[active!].file != nil:
@@ -308,10 +399,11 @@ struct WorkspaceRandomizedTests {
                 break
             }
 
-            try #require(workspace.documents.map(\.id) == tabs.map(\.id), "step \(step): tabs diverged")
+            try #require(workspace.documents.map(\.id) == tabs.map(\.id), "step \(step): documents diverged")
+            try #require(workspace.activePane.tabs.map(\.document.id) == tabs.map(\.id), "step \(step): tabs diverged")
             try #require(workspace.activeID == activeID, "step \(step): active tab diverged")
             for (document, tab) in zip(workspace.documents, tabs) {
-                try #require(Array(document.state.buffer.text.description.utf8) == tab.text,
+                try #require(Array(document.buffer.text.description.utf8) == tab.text,
                              "step \(step): “\(document.title)” text diverged")
                 try #require(document.isDirty == tab.isDirty, "step \(step): “\(document.title)” dirty flag diverged")
             }
@@ -329,7 +421,7 @@ struct CloseTests {
         let workspace = Workspace(startingUntitled: false)
         let tabs = (0..<3).map { _ in workspace.newUntitled() }
         for index in dirty {
-            tabs[index].state.insert("x")
+            tabs[index].edit { $0.insert("x") }
             tabs[index].updateDirty()
         }
         return (workspace, tabs)
@@ -384,7 +476,7 @@ struct CloseTests {
         weak var syntax: DocumentSyntax?
         do {
             let opened = try workspace.open(file("D.swift", in: temporaryFolder(), contents: "let d = 1\n"))
-            opened.syntax?.bufferDidChange(opened.state.insert("let e = 2\n"))
+            opened.syntax?.bufferDidChange(opened.edit { $0.insert("let e = 2\n") })
             opened.updateDirty()
             document = opened
             syntax = opened.syntax
@@ -443,7 +535,7 @@ struct SafeSaveTests {
     @Test func documentsSaveAtomically() throws {
         let url = try file("c.swift", in: temporaryFolder(), contents: "let c = 1\n")
         let document = try Document(contentsOf: url)
-        document.state.insert("// ")
+        document.edit { $0.insert("// ") }
         #expect(try document.write(to: url) == .atomic)
         #expect(try String(contentsOf: url, encoding: .utf8) == "// let c = 1\n")
         #expect(!document.isDirty)

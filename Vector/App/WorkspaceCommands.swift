@@ -4,7 +4,8 @@
 //
 //  Created by Ali Shavandi on 2026-11-02.
 //
-//  File and Window menu commands that act on the key window's workspace: new tab, open, and tab switching.
+//  File and Window menu commands that act on the key window's workspace: new tab, open file or folder, splitting, and
+//  switching tabs in the active pane.
 //
 
 import AppKit
@@ -12,6 +13,7 @@ import SwiftUI
 
 struct WorkspaceCommands: Commands {
     @FocusedValue(\.workspace) private var workspace
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(after: .newItem) {
@@ -21,12 +23,14 @@ struct WorkspaceCommands: Commands {
             Button("Open…") { workspace.map(Self.runOpenPanel) }
                 .keyboardShortcut("o")
                 .disabled(workspace == nil)
+            Button("Open Folder…") { runOpenFolderPanel() }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
         }
         CommandGroup(replacing: .saveItem) {
             Button("Close Tab") {
                 guard let workspace else { return }
-                if let document = workspace.activeDocument {
-                    DocumentPrompts.closeTab(document, in: workspace)
+                if let tab = workspace.activeTab {
+                    DocumentPrompts.closeTab(tab, in: workspace)
                 } else {
                     NSApp.keyWindow?.performClose(nil)  // no tabs left: ⌘W closes the window, like a browser
                 }
@@ -48,6 +52,10 @@ struct WorkspaceCommands: Commands {
         }
         CommandGroup(after: .windowArrangement) {
             Divider()
+            Button("Split Right") { workspace?.splitRight() }
+                .keyboardShortcut("\\", modifiers: .command)
+                .disabled(workspace?.activeDocument == nil)
+            Divider()
             // "{" and "}" are what ⇧[ and ⇧] type, which is what menu shortcuts match against.
             Button("Show Previous Tab") { workspace?.activatePrevious() }
                 .keyboardShortcut("{", modifiers: .command)
@@ -57,6 +65,23 @@ struct WorkspaceCommands: Commands {
                 Button(number == 9 ? "Last Tab" : "Tab \(number)") { workspace?.activateTab(number: number) }
                     .keyboardShortcut(KeyEquivalent(Character("\(number)")))
             }
+        }
+    }
+
+    /// Shows the chosen folder in the key window's sidebar, or in a new window if it already has a folder (or if
+    /// there's no window).
+    private func runOpenFolderPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open"
+        let window = NSApp.keyWindow
+        let workspace = workspace
+        Task {
+            let response = if let window { await panel.beginSheetModal(for: window) } else { panel.runModal() }
+            guard response == .OK, let url = panel.url else { return }
+            if workspace?.setRoot(url) != true { openWindow(value: url.standardizedFileURL) }
         }
     }
 

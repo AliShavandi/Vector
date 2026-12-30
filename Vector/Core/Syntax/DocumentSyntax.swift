@@ -24,14 +24,24 @@ final class DocumentSyntax {
     private var pendingEdits: [BufferEdit] = []
     private var isParsing = false
 
-    /// Called whenever `tree` is replaced with one matching the buffer. The view showing the document sets this.
-    var onNewTree: (() -> Void)?
+    /// Told whenever `tree` is replaced with one matching the buffer: one per view showing the document.
+    private var treeObservers: [TreeObserver] = []
+
+    private struct TreeObserver {
+        weak var owner: AnyObject?
+        let onNewTree: () -> Void
+    }
 
     init(language: SyntaxLanguage, currentText: @escaping () -> (text: Rope, version: UInt64)?) {
         self.language = language
         parser = SyntaxParser(language: language)
         self.currentText = currentText
         parseIfIdle()
+    }
+
+    /// Calls `onNewTree` after each new tree, for as long as `owner` is alive.
+    func observeTrees(by owner: AnyObject, _ onNewTree: @escaping () -> Void) {
+        treeObservers.append(TreeObserver(owner: owner, onNewTree: onNewTree))
     }
 
     /// Whether `tree` matches the buffer as it is now.
@@ -67,6 +77,7 @@ final class DocumentSyntax {
         guard version == currentText()?.version else { return }
         self.tree = tree
         treeVersion = version
-        onNewTree?()
+        treeObservers.removeAll { $0.owner == nil }
+        for observer in treeObservers { observer.onNewTree() }
     }
 }

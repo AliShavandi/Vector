@@ -50,6 +50,117 @@ struct SelectionSetTests {
     }
 }
 
+// MARK: - Mapping through edits from elsewhere
+
+/// Carets at `offsets`, mapped through `edits`.
+private func mapped(_ offsets: [Int], through edits: [BufferEdit]) -> [Int] {
+    offsets.map { BufferEdit.map($0, through: edits) }
+}
+
+struct SelectionMappingTests {
+    @Test func insertionMovesOnlyWhatComesAfterIt() {
+        var buffer = TextBuffer("hello world")
+        let edit = buffer.edit(6..<6, with: "XX")
+        // A caret right at the insertion stays before the new text.
+        #expect(mapped([2, 6, 8, 11], through: [edit]) == [2, 6, 10, 13])
+    }
+
+    @Test func deletionPullsEverythingInsideToItsStart() {
+        var buffer = TextBuffer("abcdefghij")
+        let edit = buffer.edit(2..<6, with: "")
+        #expect(mapped([1, 2, 4, 6, 9], through: [edit]) == [1, 2, 2, 2, 5])
+        let selection = SelectionSet(Selection(anchor: 8, head: 3)).mapped(through: [edit])
+        #expect(pairs(selection) == [[4, 2]])
+    }
+
+    @Test func replacementSendsInsideOffsetsToTheEndOfTheNewText() {
+        var buffer = TextBuffer("abcdefgh")
+        let edit = buffer.edit(2..<5, with: "WXYZ")
+        #expect(mapped([2, 3, 5, 7], through: [edit]) == [2, 6, 6, 8])
+    }
+
+    @Test func multiCursorEditsApplyInOrder() {
+        var editor = state("0123456789", carets: [1, 4])
+        let edits = editor.insert("ab")
+        #expect(editor.buffer.text.description == "0ab123ab456789")
+        #expect(mapped([0, 1, 4, 6], through: edits) == [0, 1, 6, 10])
+    }
+
+    @Test func selectionsThatCollapseTogetherMergeAndKeepThePrimary() {
+        var buffer = TextBuffer("abcdefghij")
+        let edit = buffer.edit(2..<8, with: "")
+        let selections = SelectionSet([.caret(0), .caret(3), .caret(5), .caret(9)], primaryIndex: 2)
+            .mapped(through: [edit])
+        #expect(pairs(selections) == [[0, 0], [2, 2], [3, 3]])
+        #expect(selections.primary == .caret(2))
+    }
+
+    @Test func undoMapsACaretBackWhereItWas() {
+        var buffer = TextBuffer("abcdef")
+        let deletion = buffer.edit(1..<3, with: "")
+        #expect(mapped([5], through: [deletion]) == [3])
+        let undo = buffer.undo()!
+        #expect(mapped([3], through: undo) == [5])
+    }
+
+    @Test func noEditsLeaveSelectionsAlone() {
+        let selections = SelectionSet([.caret(1), Selection(anchor: 5, head: 3)], primaryIndex: 1)
+        #expect(pairs(selections.mapped(through: [])) == [[1, 1], [5, 3]])
+    }
+
+    /// Follows every original byte through random transactions, undos, and redos. Mapped offsets must stay in the
+    /// text and in order, and an offset whose neighbors no edit touched must still sit between them.
+    @Test(arguments: [40, 41, 42, 43] as [UInt64])
+    func randomEditsMatchReference(seed: UInt64) {
+        var rng = SplitMix64(state: seed)
+        let initialLength = 200
+        var buffer = TextBuffer(String(repeating: "a", count: initialLength))
+        // ids[i] is the identity of byte i; inserted bytes get fresh ones.
+        var ids = Array(0..<initialLength)
+        var nextID = initialLength
+        var offsets = Array(0...initialLength)
+
+        func apply(_ edits: [BufferEdit]) {
+            for edit in edits {
+                ids.replaceSubrange(edit.oldRange, with: (0..<edit.newRange.count).map { nextID + $0 })
+                nextID += edit.newRange.count
+            }
+            offsets = offsets.map { BufferEdit.map($0, through: edits) }
+        }
+
+        for _ in 0..<400 {
+            let roll = Int.random(in: 0..<10, using: &rng)
+            if roll == 0, let edits = buffer.undo() {
+                apply(edits)
+            } else if roll == 1, let edits = buffer.redo() {
+                apply(edits)
+            } else {
+                var edits: [BufferEdit] = []
+                buffer.transact { buffer in
+                    for _ in 0..<Int.random(in: 1...3, using: &rng) {
+                        let length = buffer.text.utf8Count
+                        let lower = Int.random(in: 0...length, using: &rng)
+                        let upper = min(length, lower + Int.random(in: 0...6, using: &rng))
+                        let text = String(repeating: "b", count: Int.random(in: 0...4, using: &rng))
+                        edits.append(buffer.edit(lower..<upper, with: text))
+                    }
+                }
+                apply(edits)
+            }
+            #expect(ids.count == buffer.text.utf8Count)
+        }
+
+        let index = Dictionary(uniqueKeysWithValues: ids.enumerated().map { ($1, $0) })
+        #expect(zip(offsets, offsets.dropFirst()).allSatisfy { $0 <= $1 })
+        #expect(offsets.allSatisfy { (0...ids.count).contains($0) })
+        #expect(offsets[0] == 0)
+        for offset in 1..<initialLength {
+            guard let before = index[offset - 1], let after = index[offset], after == before + 1 else { continue }
+            #expect(offsets[offset] == after, "offset \(offset)")
+        }
+    }
+}
+
 // MARK: - Editing
 
 struct EditorStateTests {

@@ -9,15 +9,66 @@ import AppKit
 import SwiftUI
 
 struct ContentView: View {
-    /// Each window has its own tabs.
-    @State private var workspace = Workspace()
+    /// Each window has its own folder, panes and tabs.
+    @State private var workspace: Workspace
+    @State private var sidebar = NavigationSplitViewVisibility.all
+
+    init(folder: URL? = nil) {
+        _workspace = State(initialValue: Workspace(folder: folder))
+    }
 
     var body: some View {
         let active = workspace.activeDocument
+        let hasFolder = workspace.rootURL != nil
+        NavigationSplitView(columnVisibility: $sidebar) {
+            if let tree = workspace.fileTree {
+                FileTreeSidebar(tree: tree, workspace: workspace)
+            }
+        } detail: {
+            HSplitView {
+                // Keyed by pane, so splitting or closing a pane never hands another pane's viewport (its text view,
+                // focus, and find bar) to a different pane.
+                ForEach(workspace.panes) { pane in
+                    PaneView(pane: pane, workspace: workspace)
+                        .frame(minWidth: 200, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .toolbar(removing: hasFolder ? nil : .sidebarToggle)
+        .onChange(of: hasFolder, initial: true) { _, hasFolder in sidebar = hasFolder ? .all : .detailOnly }
+        // Reading every document's `isDirty` here is cheap: it only changes when a tab gains or loses its dot.
+        .background(WindowState(workspace: workspace, title: title(for: active), url: active?.fileURL,
+                                isEdited: workspace.documents.contains { $0.isDirty }))
+        .focusedSceneValue(\.workspace, workspace)
+    }
+
+    /// "folder — file", or whichever of the two there is.
+    private func title(for document: Document?) -> String {
+        [workspace.rootURL?.lastPathComponent, document?.title].compactMap { $0 }.joined(separator: " — ")
+            .ifEmpty("Vector")
+    }
+}
+
+private extension String {
+    func ifEmpty(_ fallback: String) -> String { isEmpty ? fallback : self }
+}
+
+/// One pane: its tab bar over the editor showing its active tab.
+private struct PaneView: View {
+    let pane: Pane
+    let workspace: Workspace
+
+    var body: some View {
+        let activate = { [workspace, pane] in workspace.activate(pane) }
         VStack(spacing: 0) {
-            TabBar(workspace: workspace) { DocumentPrompts.closeTab($0, in: workspace) }
-            if let active {
-                EditorViewportRepresentable(document: active)
+            TabBar(pane: pane, activate: { tab in
+                activate()
+                pane.activate(tab.id)
+            }, close: { DocumentPrompts.closeTab($0, in: workspace) })
+            if let tab = pane.activeTab {
+                EditorViewportRepresentable(tab: tab, isActive: pane.id == workspace.activePaneID,
+                                            didBecomeFocused: activate)
             } else {
                 VStack(spacing: 6) {
                     Text("No open files")
@@ -29,10 +80,6 @@ struct ContentView: View {
                 .background(Color(nsColor: .textBackgroundColor))
             }
         }
-        // Reading every tab's `isDirty` here is cheap: it only changes when a tab gains or loses its dot.
-        .background(WindowState(workspace: workspace, title: active?.title ?? "Vector", url: active?.fileURL,
-                                isEdited: workspace.documents.contains { $0.isDirty }))
-        .focusedSceneValue(\.workspace, workspace)
     }
 }
 
@@ -41,19 +88,27 @@ extension FocusedValues {
     @Entry var workspace: Workspace?
 }
 
-/// Hosts the AppKit editor viewport and points it at the active document. The viewport keeps its own state, so
-/// switching documents is the only update.
+/// Hosts the AppKit editor viewport and points it at the pane's active tab. The viewport keeps its own state, so
+/// switching tabs and moving the focus between panes are the only updates.
 struct EditorViewportRepresentable: NSViewRepresentable {
-    let document: Document
+    let tab: EditorTab
+    let isActive: Bool
+    let didBecomeFocused: () -> Void
 
     func makeNSView(context: Context) -> EditorViewport {
         let viewport = EditorViewport()
-        viewport.show(document)
+        update(viewport)
         return viewport
     }
 
     func updateNSView(_ viewport: EditorViewport, context: Context) {
-        viewport.show(document)
+        update(viewport)
+    }
+
+    private func update(_ viewport: EditorViewport) {
+        viewport.show(tab)
+        viewport.didBecomeFocused = didBecomeFocused
+        viewport.isActivePane = isActive
     }
 }
 

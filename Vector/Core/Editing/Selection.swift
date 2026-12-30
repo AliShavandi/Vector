@@ -94,6 +94,18 @@ nonisolated struct SelectionSet: Sendable {
         normalize()
     }
 
+    /// These selections after `edits` made somewhere else, such as in another pane showing the same document. Each end
+    /// moves as `BufferEdit.map` says; selections that end up overlapping merge.
+    func mapped(through edits: [BufferEdit]) -> SelectionSet {
+        guard !edits.isEmpty else { return self }
+        var mapped = self
+        mapped.update { selection in
+            Selection(anchor: BufferEdit.map(selection.anchor, through: edits),
+                      head: BufferEdit.map(selection.head, through: edits), goalColumn: selection.goalColumn)
+        }
+        return mapped
+    }
+
     /// Sorts by range and merges selections that overlap, or carets that coincide. Selections that only touch stay
     /// separate, so adjacent matches of "select next occurrence" remain distinct.
     private mutating func normalize() {

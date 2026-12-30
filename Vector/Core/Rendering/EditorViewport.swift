@@ -4,7 +4,8 @@
 //
 //  Created by Ali Shavandi on 2026-10-25.
 //
-//  NSTextView-based editor viewport showing one Document at a time. AppKit only — not SwiftUI.
+//  NSTextView-based editor viewport showing one EditorTab (a document, with this view's cursors and scroll) at a
+//  time. AppKit only — not SwiftUI.
 //
 //  The text view renders from its own NSTextStorage (a UTF-16 copy); every change is mirrored into the
 //  TextBuffer, which stays the source of truth for parsing, LSP, and undo. A rope-backed NSTextStorage that
@@ -14,12 +15,17 @@
 //  several, EditorTextView routes input to the EditorState engine, and edits flow the other way: buffer first, then
 //  the storage.
 //
+//  Several viewports can show tabs of one document. Every buffer change is reported through `Document.didEdit`, which
+//  brings the others along: each keeps its own storage and mirrors the edits into it.
+//
 
 import AppKit
 
-final class EditorViewport: NSView, NSTextViewDelegate {
-    /// The document on screen. Its `state` isn't observed, so keystrokes never invalidate SwiftUI.
-    private(set) var document = Document()
+final class EditorViewport: NSView, NSTextViewDelegate, EditorTabView {
+    /// The tab on screen. Neither its cursors nor its document's buffer are observed, so keystrokes never invalidate
+    /// SwiftUI.
+    private(set) var tab = EditorTab(document: Document())
+    var document: Document { tab.document }
     /// Colors from the document's parse; nil for plain text and untitled documents.
     private var highlighter: SyntaxHighlighter?
     /// The typing the last undo step is still open to, if any.
@@ -47,13 +53,18 @@ final class EditorViewport: NSView, NSTextViewDelegate {
     // `_modify` rather than `set`, so edits mutate the document's buffer in place: a get/set round trip would copy
     // it, and the rope would lose its in-place edit path.
     private var state: EditorState {
-        get { document.state }
-        _modify { yield &document.state }
+        get { tab.state }
+        _modify { yield &tab.state }
     }
 
     private var buffer: TextBuffer {
-        get { state.buffer }
-        _modify { yield &state.buffer }
+        get { document.buffer }
+        _modify { yield &document.buffer }
+    }
+
+    private var selections: SelectionSet {
+        get { tab.cursors.selections }
+        _modify { yield &tab.cursors.selections }
     }
 
     private let textAttributes: [NSAttributedString.Key: Any] = [
@@ -127,9 +138,27 @@ final class EditorViewport: NSView, NSTextViewDelegate {
         textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
     }
 
+    // MARK: Focus
+
+    /// Whether this is the window's active pane, which keeps the keyboard focus: becoming active takes it.
+    var isActivePane = true {
+        didSet { if isActivePane, !oldValue { focus() } }
+    }
+    /// Called when the text view takes the focus, e.g. on a click, so the pane it's in can become the active one.
+    var didBecomeFocused: (() -> Void)?
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        window?.makeFirstResponder(textView)
+        if isActivePane { focus() }
+    }
+
+    private func focus() {
+        guard let window, window.firstResponder !== textView else { return }
+        window.makeFirstResponder(textView)
+    }
+
+    func textViewDidBecomeFirstResponder() {
+        didBecomeFocused?()
     }
 
     // MARK: Mirroring edits into the buffer
@@ -177,16 +206,16 @@ final class EditorViewport: NSView, NSTextViewDelegate {
         // The old selections may now point past the text. NSTextView reports its new selection right after this; until
         // then, a caret after the last edit keeps them valid.
         if let last = bufferEdits.last {
-            state.selections = SelectionSet(.caret(last.newRange.upperBound))
+            selections = SelectionSet(.caret(last.newRange.upperBound))
             self.textView.secondarySelections = []
         }
-        document.syntax?.bufferDidChange(bufferEdits)
+        document.didEdit(bufferEdits, from: text, by: tab)
         return true
     }
 
     // MARK: Selections
 
-    var hasMultipleSelections: Bool { state.selections.count > 1 }
+    var hasMultipleSelections: Bool { selections.count > 1 }
 
     func textViewDidChangeSelection(_ notification: Notification) {
         guard !isDrivingSelection else { return }
@@ -196,23 +225,23 @@ final class EditorViewport: NSView, NSTextViewDelegate {
         let range = textView.selectedRange()
         let lower = text.offset(atUTF16: range.location)
         let upper = text.offset(atUTF16: NSMaxRange(range))
-        let current = state.selections.primary
-        let unchanged = state.selections.count == 1 && current.range == lower..<upper
+        let current = selections.primary
+        let unchanged = selections.count == 1 && current.range == lower..<upper
         // NSTextView doesn't expose which end moves; keep ours (and the goal column) if the range is the same.
-        state.selections = SelectionSet(unchanged ? current : Selection(anchor: lower, head: upper))
+        selections = SelectionSet(unchanged ? current : Selection(anchor: lower, head: upper))
         textView.secondarySelections = []
     }
 
-    /// Shows `state.selections` in the text view: the primary natively, the rest drawn by the text view. Scrolls the
+    /// Shows `selections` in the text view: the primary natively, the rest drawn by the text view. Scrolls the
     /// primary's head into view unless `scroll` is false.
     private func showSelections(scroll: Bool = true) {
         let text = buffer.text
-        let primary = state.selections.primary
+        let primary = selections.primary
         let primaryRange = utf16Range(primary.range, in: text)
         driveSelection { textView.setSelectedRange(primaryRange) }
-        textView.secondarySelections = state.selections.items.indices
-            .filter { $0 != state.selections.primaryIndex }
-            .map { utf16Range(state.selections.items[$0].range, in: text) }
+        textView.secondarySelections = selections.items.indices
+            .filter { $0 != selections.primaryIndex }
+            .map { utf16Range(selections.items[$0].range, in: text) }
         if scroll {
             textView.scrollRangeToVisible(NSRange(location: text.utf16Offset(at: primary.head), length: 0))
         }
@@ -231,13 +260,13 @@ final class EditorViewport: NSView, NSTextViewDelegate {
 
     func toggleCaret(atCharacterIndex index: Int) {
         if textView.hasMarkedText() { textView.unmarkText() }
-        state.selections.toggleCaret(at: buffer.text.offset(atUTF16: index))
+        selections.toggleCaret(at: buffer.text.offset(atUTF16: index))
         showSelections()
     }
 
     func collapseSelections() {
         guard hasMultipleSelections else { return }
-        state.selections.collapseToPrimary()
+        selections.collapseToPrimary()
         showSelections()
     }
 
@@ -379,10 +408,10 @@ final class EditorViewport: NSView, NSTextViewDelegate {
                              _ operation: (inout EditorState, Bool) -> [BufferEdit]) {
         if textView.hasMarkedText() { textView.unmarkText() }
         let coalesce = kind != .other && !newline
-        let heads = state.selections.items.map(\.head)
+        let heads = selections.items.map(\.head)
         let continuesRun = typingRun.map {
             $0.kind == kind && $0.version == buffer.version && $0.carets == heads
-                && state.selections.items.allSatisfy(\.isEmpty) && ContinuousClock.now - $0.time < Self.typingPause
+                && selections.items.allSatisfy(\.isEmpty) && ContinuousClock.now - $0.time < Self.typingPause
         } ?? false
         if coalesce && !continuesRun { buffer.breakUndoCoalescing() }
 
@@ -390,7 +419,7 @@ final class EditorViewport: NSView, NSTextViewDelegate {
         let edits = operation(&state, coalesce)
         if !edits.isEmpty {
             typingRun = coalesce
-                ? TypingRun(kind: kind, version: buffer.version, carets: state.selections.items.map(\.head), time: .now)
+                ? TypingRun(kind: kind, version: buffer.version, carets: selections.items.map(\.head), time: .now)
                 : nil
         }
         applyEngineEdits(edits, from: previous)
@@ -400,7 +429,7 @@ final class EditorViewport: NSView, NSTextViewDelegate {
     private func applyEngineEdits(_ edits: [BufferEdit], from previous: Rope) {
         if !edits.isEmpty {
             driveSelection { mirrorIntoStorage(edits, from: previous) }
-            document.syntax?.bufferDidChange(edits)
+            document.didEdit(edits, from: previous, by: tab)
             textView.didChangeText()
         }
         showSelections()
@@ -467,55 +496,63 @@ final class EditorViewport: NSView, NSTextViewDelegate {
 
     // MARK: Showing a document
 
-    /// Shows `document`, picking up its text, selections, scroll position, and parse where they were left. Only the
-    /// shown document has text storage and layout; switching rebuilds them from its buffer.
-    func show(_ document: Document) {
-        guard document !== self.document else { return }
+    /// Shows `tab`, picking up its document's text and parse and the tab's selections and scroll position where they
+    /// were left. Only the shown tab has text storage and layout; switching rebuilds them from its buffer.
+    func show(_ tab: EditorTab) {
+        guard tab !== self.tab else { return }
         if textView.hasMarkedText() { textView.unmarkText() }
         // Keystrokes before and after a switch never undo as one step.
         buffer.breakUndoCoalescing()
         typingRun = nil
-        self.document.viewState = captureViewState()
+        self.tab.viewState = captureViewState(in: buffer.text)
+        if self.tab.view === self { self.tab.view = nil }
 
-        self.document = document
+        self.tab = tab
+        tab.view = self
         driveSelection {
             textView.textStorage?.setAttributedString(
                 NSAttributedString(string: buffer.text.description, attributes: textAttributes))
         }
         showSelections(scroll: false)
-        restore(document.viewState)
+        restore(tab.viewState)
         syncHighlighter()
     }
 
+    var viewState: EditorTab.ViewState { captureViewState(in: buffer.text) }
+
     /// The top visible line, as a text position rather than a point: layout is non-contiguous, so a point's meaning
     /// depends on how much has been laid out.
-    private func captureViewState() -> Document.ViewState {
+    /// `text` is what the storage holds, which lags the buffer while an edit from another view is being mirrored.
+    private func captureViewState(in text: Rope) -> EditorTab.ViewState {
         guard let layoutManager = textView.layoutManager, let container = textView.textContainer,
-              layoutManager.numberOfGlyphs > 0 else { return Document.ViewState() }
+              layoutManager.numberOfGlyphs > 0 else { return EditorTab.ViewState() }
         let visible = scrollView.contentView.bounds
         let origin = textView.textContainerOrigin
         let glyph = layoutManager.glyphIndex(for: NSPoint(x: 0, y: visible.minY - origin.y), in: container)
         let lineTop = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + origin.y
         let character = layoutManager.characterIndexForGlyph(at: glyph)
-        return Document.ViewState(topOffset: buffer.text.offset(atUTF16: character),
+        return EditorTab.ViewState(topOffset: text.offset(atUTF16: character),
                                   offsetIntoTopLine: Double(visible.minY - lineTop), scrollX: Double(visible.minX))
     }
 
-    private func restore(_ viewState: Document.ViewState) {
-        guard let layoutManager = textView.layoutManager else { return }
+    private func restore(_ viewState: EditorTab.ViewState) {
+        guard let layoutManager = textView.layoutManager, let container = textView.textContainer else { return }
         let text = buffer.text
-        let offset = min(viewState.topOffset, text.utf8Count)
-        let line = text.lineRange(text.point(at: offset).row)
-        var y = 0.0
-        if line.lowerBound < text.utf8Count {
-            let glyphs = layoutManager.glyphRange(
-                forCharacterRange: NSRange(location: text.utf16Offset(at: line.lowerBound), length: 0),
-                actualCharacterRange: nil)
-            layoutManager.ensureLayout(forGlyphRange: glyphs)
-            y = layoutManager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil).minY
-                + textView.textContainerOrigin.y + viewState.offsetIntoTopLine
+        let row = text.point(at: min(viewState.topOffset, text.utf8Count)).row
+        let line = text.lineRange(row)
+        guard line.lowerBound < text.utf8Count else { return textView.scroll(NSPoint(x: viewState.scrollX, y: 0)) }
+        let glyph = layoutManager.glyphIndexForCharacter(at: text.utf16Offset(at: line.lowerBound))
+        let origin = textView.textContainerOrigin
+        // With non-contiguous layout, a line that hasn't been laid out only has an estimated position, and laying out
+        // the text where that lands can put a different line there. So scroll, check which line came out on top, and
+        // scroll again from the line's now laid-out position until they agree.
+        for _ in 0..<3 {
+            let lineTop = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).minY + origin.y
+            textView.scroll(NSPoint(x: viewState.scrollX, y: lineTop + viewState.offsetIntoTopLine))
+            let topY = scrollView.contentView.bounds.minY - viewState.offsetIntoTopLine - origin.y
+            let top = layoutManager.characterIndexForGlyph(at: layoutManager.glyphIndex(for: NSPoint(x: 0, y: topY), in: container))
+            if text.point(at: text.offset(atUTF16: top)).row == row { break }
         }
-        textView.scroll(NSPoint(x: viewState.scrollX, y: y))
     }
 
     /// Matches the highlighter to the document's parse: a new one for a new document or language, none for plain
@@ -527,8 +564,26 @@ final class EditorViewport: NSView, NSTextViewDelegate {
         highlighter = document.syntax.map { SyntaxHighlighter(syntax: $0, textView: textView) }
     }
 
+    // MARK: Changes from other views
+
+    func tab(_ tab: EditorTab, didChange edits: [BufferEdit], from previous: Rope) {
+        guard tab === self.tab else { return }
+        if textView.hasMarkedText() { textView.unmarkText() }
+        // Keep the same line at the top: on its own, text inserted or removed above it would scroll this view.
+        var top = captureViewState(in: previous)
+        top.topOffset = BufferEdit.map(top.topOffset, through: edits)
+        driveSelection { mirrorIntoStorage(edits, from: previous) }
+        textView.didChangeText()
+        showSelections(scroll: false)
+        restore(top)
+    }
+
+    func documentFileDidChange() {
+        syncHighlighter()  // Save As may have changed the language
+    }
+
     // MARK: Save
-    // Through the responder chain, so it saves whatever the viewport is showing and resyncs its highlighter.
+    // Through the responder chain, so it saves whatever the viewport is showing.
 
     @objc func saveDocument(_ sender: Any?) {
         Task { if await DocumentPrompts.save(document, in: window) { didSave() } }
@@ -540,6 +595,5 @@ final class EditorViewport: NSView, NSTextViewDelegate {
 
     private func didSave() {
         typingRun = nil
-        syncHighlighter()  // Save As may have changed the language
     }
 }

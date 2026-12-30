@@ -18,11 +18,14 @@ struct VectorApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        // Keyed by folder: Open Folder from a window that already has one opens (or brings forward) that folder's
+        // window. A plain new window has none.
+        WindowGroup(for: URL.self) { $folder in
+            ContentView(folder: folder)
         }
         .commands {
             WorkspaceCommands()
+            SidebarCommands()  // Toggle Sidebar, ⌃⌘S
             // SwiftUI's default Edit menu has no Find items, so the text view's find bar had no way to open.
             CommandGroup(after: .pasteboard) {
                 Menu("Find") {
