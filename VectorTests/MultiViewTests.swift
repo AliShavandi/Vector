@@ -163,6 +163,50 @@ struct MultiViewTests {
         views.expectInSync()
     }
 
+    /// Every way a viewport changes the text moves the document's anchors, once, whichever view it was.
+    @Test func anchorsFollowEditsFromEitherView() async throws {
+        let original = TextBuffer(lines(12)).text
+        let views = TwoViews(text: lines(12)) { a, b in
+            a.cursors.selections = SelectionSet(.caret(start(of: 2, in: original)))
+            b.cursors.selections = SelectionSet([.caret(start(of: 4, in: original)), .caret(start(of: 6, in: original))],
+                                                primaryIndex: 0)
+        }
+        defer { views.close() }
+        let layer = views.document.makeAnchorLayer((0..<12).map { Anchor(offset: start(of: $0, in: original), bias: .right) })
+        /// Each anchor still stands right before its own line's text.
+        func expectAttached(_ change: Comment, sourceLocation: SourceLocation = #_sourceLocation) {
+            let text = views.text
+            let found = layer.anchors.map { text.string(in: $0.offset..<text.lineEnd(of: $0.offset)).lowercased() }
+            #expect(Array(found) == (0..<12).map { "line \($0)" }, change, sourceLocation: sourceLocation)
+            views.expectInSync(sourceLocation: sourceLocation)
+        }
+
+        views.textA.insertText("new ", replacementRange: noReplacement)
+        expectAttached("typing in A")
+        views.viewportB.insertAtSelections("// ")
+        expectAttached("multi-cursor insert in B")
+        #expect(views.text.string(in: views.text.lineRange(6)) == "// line 6")
+        views.viewportA.undo()
+        expectAttached("undo from A")
+        views.viewportB.redo()
+        expectAttached("redo from B")
+
+        // The way Replace All does it: several ranges in one native change.
+        let ranges = [0, 8].map { NSRange(location: views.text.utf16Offset(at: start(of: $0, in: views.text)), length: 4) }
+        let storage = try #require(views.textA.textStorage)
+        try #require(views.textA.shouldChangeText(inRanges: ranges.map { NSValue(range: $0) }, replacementStrings: ["LINE", "LINE"]))
+        storage.beginEditing()
+        for range in ranges.reversed() { storage.replaceCharacters(in: range, with: "LINE") }
+        storage.endEditing()
+        views.textA.didChangeText()
+        expectAttached("multi-range replacement in A")
+
+        views.textB.setSelectedRange(NSRange(location: 0, length: 0))
+        views.textB.insertText("x\r\ny ", replacementRange: noReplacement)
+        try await waitUntil("the normalized text was never reinserted") { views.text.lineCount == 13 }
+        expectAttached("CRLF paste in B")
+    }
+
     @Test func theOtherViewKeepsItsTopLineWhenTextIsAddedAbove() throws {
         let original = TextBuffer(lines(3_000)).text
         let views = TwoViews(text: lines(3_000)) { _, b in

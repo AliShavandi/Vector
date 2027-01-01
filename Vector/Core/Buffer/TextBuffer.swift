@@ -47,15 +47,33 @@ nonisolated struct BufferEdit: Hashable, Sendable {
     /// (so text inserted at a caret goes after it); offsets after it move with the text; offsets inside the replaced
     /// range go to the end of the new text.
     static func map(_ offset: Int, through edits: [BufferEdit]) -> Int {
-        edits.reduce(offset) { offset, edit in
-            if offset <= edit.oldRange.lowerBound {
-                offset
-            } else if offset >= edit.oldRange.upperBound {
-                offset + edit.newRange.count - edit.oldRange.count
-            } else {
-                edit.newRange.upperBound
-            }
+        edits.reduce(offset) { $1.map($0, insertedAt: .left, replacedAround: .right) }
+    }
+
+    /// Where an anchor at `offset` ends up after `edits` (in application order). `bias` says which side of the new text
+    /// it goes to when text is inserted exactly at it or replaces a range around it; a deletion around it leaves it
+    /// where the text was. At either edge of a replaced range the text beyond the edge is still there, so it stays at
+    /// that edge whatever its bias, and two anchors around a word still surround whatever replaces the word.
+    static func map(_ offset: Int, bias: Anchor.Bias, through edits: [BufferEdit]) -> Int {
+        edits.reduce(offset) { $1.map($0, insertedAt: bias, replacedAround: bias) }
+    }
+
+    /// Where `offset` ends up after this edit: `insertion` decides for text inserted exactly at it, `replacement` for
+    /// a replaced range it's strictly inside.
+    @inline(__always)
+    func map(_ offset: Int, insertedAt insertion: Anchor.Bias, replacedAround replacement: Anchor.Bias) -> Int {
+        if offset < oldRange.lowerBound { return offset }
+        if offset > oldRange.upperBound { return offset + newRange.count - oldRange.count }
+        let bias: Anchor.Bias = if oldRange.isEmpty {
+            insertion
+        } else if offset == oldRange.lowerBound {
+            .left
+        } else if offset == oldRange.upperBound {
+            .right
+        } else {
+            replacement
         }
+        return bias == .left ? newRange.lowerBound : newRange.upperBound
     }
 
     /// The net change made by `edits` (in application order) as disjoint replacements, ascending: byte ranges in the

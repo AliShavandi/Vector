@@ -30,6 +30,8 @@ final class Document: Identifiable {
     let untitledName: String
     /// Every tab showing this document. Weak: a tab registers itself and is dropped when it goes away.
     @ObservationIgnored private let tabs = NSHashTable<EditorTab>.weakObjects()
+    /// The anchors to move with the text. Weak: a layer lasts as long as the consumer that asked for it keeps it.
+    @ObservationIgnored private let anchorLayers = NSHashTable<AnchorLayer>.weakObjects()
 
     init(untitledName: String = "Untitled") {
         buffer = TextBuffer()
@@ -61,13 +63,23 @@ final class Document: Identifiable {
         tabs.add(tab)
     }
 
+    /// Anchors at positions in the current text, which follow every later edit for as long as the caller keeps the layer.
+    func makeAnchorLayer(_ anchors: some Sequence<Anchor> = []) -> AnchorLayer {
+        assert(!isBufferLent, "makeAnchorLayer while the buffer is lent out")
+        let layer = AnchorLayer(anchors)
+        anchorLayers.add(layer)
+        return layer
+    }
+
     /// Call after every change to the buffer (typing, engine edits, undo, redo) with its edits, in application order,
-    /// and the text from before them. Updates the parse once, and moves every other tab's cursors and scroll position
-    /// with the text and brings any view showing them up to date. `tab` is the one the change was made through, which
-    /// has already updated itself.
+    /// and the text from before them. Moves the anchors and updates the parse once, and moves every other tab's cursors
+    /// and scroll position with the text and brings any view showing them up to date. `tab` is the one the change was
+    /// made through, which has already updated itself.
     func didEdit(_ edits: [BufferEdit], from previous: Rope, by tab: EditorTab?) {
         assert(!isBufferLent, "didEdit while the buffer is lent out")
         guard !edits.isEmpty else { return }
+        // First, so a view redrawing below reads anchors that match the new text.
+        for layer in anchorLayers.allObjects { layer.bufferDidChange(edits) }
         syntax?.bufferDidChange(edits)
         for other in tabs.allObjects where other !== tab {
             other.documentDidChange(edits, from: previous)

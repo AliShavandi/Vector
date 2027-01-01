@@ -75,7 +75,7 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
                        nodes, kept current by FSEvents), save/close prompts
 /Account             — Sign-up/log-in UI, Supabase client, account state (app shell, not core)
 /Core
-  /Buffer            — Text buffer / rope, value-type internals
+  /Buffer            — Text buffer / rope, value-type internals; anchors (positions that follow edits)
   /Editing           — Selections/multi-cursor engine over the buffer (EditorState), keymap dispatch
   /Rendering         — NSTextView-based viewport, Core Text integration
   /Syntax            — tree-sitter bindings, grammar loading
@@ -109,10 +109,10 @@ When in doubt: if it runs on every keystroke or every frame, it's core. If it's 
 
 ## Roadmap Reference
 
-See the project plan doc for the full phase breakdown, including Phase 2.5 (Backend & User Accounts). Current phase: **Phase 2, slice 1 complete** (on top of Phase 1's rope buffer, AppKit viewport, tree-sitter highlighting, undo with typing coalescing, multi-cursor editing, keymap, atomic saves and unsaved-changes prompts): per-view state on `EditorTab` with every view of a document kept in sync, panes with per-pane tabs and Split Right (⌘\), Open Folder (⇧⌘O; a second folder opens a new window) with a native file tree sidebar watched through FSEvents. Next in Phase 2: git integration and the diff viewer, then anchors, then ligature fonts. Known follow-ups: detecting open files changed on disk, autosave, disambiguating same-named tabs, an undo-history cap, Open Recent, restoring windows and folders on relaunch, keyboard navigation in the file tree (update this line as phases complete, so a fresh Claude Code session immediately knows where the project stands).
+See the project plan doc for the full phase breakdown, including Phase 2.5 (Backend & User Accounts). Current phase: **Phase 2, slices 1 and 2 complete** (on top of Phase 1's rope buffer, AppKit viewport, tree-sitter highlighting, undo with typing coalescing, multi-cursor editing, keymap, atomic saves and unsaved-changes prompts): per-view state on `EditorTab` with every view of a document kept in sync, panes with per-pane tabs and Split Right (⌘\), Open Folder (⇧⌘O; a second folder opens a new window) with a native file tree sidebar watched through FSEvents; anchors with a left or right bias, held in per-consumer `AnchorLayer`s that `Document.didEdit` keeps current (nothing uses them yet). Next in Phase 2: git integration and the diff viewer, then ligature fonts. Known follow-ups: line commands (indent, outdent, toggle comment, move line) replace whole blocks in one edit, so anchors and other panes' cursors inside jump to the block's edges — fix before the first anchor consumer ships; detecting open files changed on disk, autosave, disambiguating same-named tabs, an undo-history cap, Open Recent, restoring windows and folders on relaunch, keyboard navigation in the file tree (update this line as phases complete, so a fresh Claude Code session immediately knows where the project stands).
 
 Planned features by phase (alongside the plan doc):
-- **Phase 2:** multiple panes with the per-view state refactor (done), Open Folder and the file tree (done); git integration and a generic diff viewer; then anchors, then ligature fonts with font settings
+- **Phase 2:** multiple panes with the per-view state refactor (done), Open Folder and the file tree (done); anchors (done); then git integration and a generic diff viewer; then ligature fonts with font settings
 - **Phase 3:** built-in terminal; debugger UI on top of DAP
 - **Phase 4:** Vim modal layer in core
 - **Phase 7:** multibuffer editing (excerpts from many files in one editable view, built on anchors)
